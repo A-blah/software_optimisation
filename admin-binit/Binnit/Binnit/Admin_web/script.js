@@ -769,7 +769,7 @@ function initFirebaseData() {
     // ── 8. Pickup Requests (Requests page) ─────────────────────────────────
     const reqTbody = setLoading('requestsTableBody', 8);
     db.collection('pickupRequests').onSnapshot(snapshot => {
-        let total = 0, pending = 0, assigned = 0, completed = 0;
+        let total = 0, pending = 0, assigned = 0, completed = 0, waiting = 0;
         if (reqTbody) reqTbody.innerHTML = '';
         if (snapshot.empty && reqTbody) {
             reqTbody.innerHTML = '<tr class="loading-row"><td colspan="8">No pickup requests found.</td></tr>';
@@ -781,6 +781,7 @@ function initFirebaseData() {
             if (sl === 'pending') pending++;
             else if (sl === 'assigned') assigned++;
             else if (sl === 'completed') completed++;
+            else if (sl === 'waiting') waiting++;
 
             if (!reqTbody) return;
             const reqId = r.requestId || r.request_id || doc.id.slice(0, 8).toUpperCase();
@@ -811,6 +812,7 @@ function initFirebaseData() {
         setStat('statPendingRequests', pending.toLocaleString());
         setStat('statAssignedRequests', assigned.toLocaleString());
         setStat('statCompletedRequests', completed.toLocaleString());
+        setStat('statWaitingRequests', waiting.toLocaleString());
         const badge = document.getElementById('requestsBadge');
         if (badge) badge.textContent = pending + assigned;
     }, err => {
@@ -929,46 +931,380 @@ function initFirebaseData() {
         });
     }, err => console.error('[overview users]', err));
 
+
+    // Kick off auto-assignment engines
+    initAutoAssignmentEngine();
+    initCompletionCleanupEngine();
+    initActiveAssignmentsPanel();
+
 } // end initFirebaseData
 
+// =============================================================
+// AUTO-ASSIGNMENT ENGINE
+// Watches pickupRequests where status=="pending" and auto-assigns
+// the nearest online, non-busy collector via Firestore batch write.
+// Runs entirely in the admin browser tab (free-tier compatible).
+// =============================================================
 
-// ─── Assign Collector Modal ───────────────────────────────────────────────────
-let _assignTargetRow = null;    // the <tr> being assigned
-let _assignDocId     = null;    // Firestore document ID of the request
-let _collectorsCache = [];      // [{id, name, phone, city, rating}]
+/** Haversine distance in km between two GeoPoints (or {lat,lng} objects) */
+function _haversineKm(a, b) {
+    if (!a || !b) return Infinity;
+    const R = 6371;
+    const toRad = x => x * Math.PI / 180;
+    const lat1 = typeof a.latitude !== 'undefined' ? a.latitude : a.lat;
+    const lon1 = typeof a.longitude !== 'undefined' ? a.longitude : a.lng;
+    const lat2 = typeof b.latitude !== 'undefined' ? b.latitude : b.lat;
+    const lon2 = typeof b.longitude !== 'undefined' ? b.longitude : b.lng;
+    if (lat1 == null || lat2 == null) return Infinity;
+    const dLat = toRad(lat2 - lat1);
+    const dLon = toRad(lon2 - lon1);
+    const sinLat = Math.sin(dLat / 2);
+    const sinLon = Math.sin(dLon / 2);
+    const a2 = sinLat * sinLat + Math.cos(toRad(lat1)) * Math.cos(toRad(lat2)) * sinLon * sinLon;
+    return R * 2 * Math.atan2(Math.sqrt(a2), Math.sqrt(1 - a2));
+}
 
-/**
- * Opens the assign-collector modal for the given table row.
- * Fetches collectors from Firestore and populates the dropdown.
- */
+// Track request IDs currently being processed to prevent double-processing
+const _processingRequests = new Set();
+
+function initAutoAssignmentEngine() {
+    const statusEl = document.getElementById('autoEngineStatus');
+    if (statusEl) statusEl.textContent = '\uD83D\uDFE2 Engine Active';
+
+    db.collection('pickupRequests')
+        .where('status', '==', 'pending')
+        .onSnapshot(snapshot => {
+            snapshot.docChanges().forEach(change => {
+                // Only handle newly added pending requests
+                if (change.type !== 'added') return;
+                const docId = change.doc.id;
+                const reqData = change.doc.data();
+
+                // Skip if already being processed (prevent duplicate handling)
+                if (_processingRequests.has(docId)) return;
+                _processingRequests.add(docId);
+
+                console.log('[AutoAssign] New pending request:', docId, reqData);
+                _autoAssignRequest(docId, reqData).finally(() => {
+                    _processingRequests.delete(docId);
+                });
+            });
+        }, err => {
+            console.error('[AutoAssign] Listener error:', err);
+            if (statusEl) statusEl.textContent = '\u26A0\uFE0F Engine Error';
+            if (statusEl) statusEl.style.color = '#ef4444';
+        });
+}
+
+async function _autoAssignRequest(requestDocId, reqData) {
+    const city       = reqData.city || '';
+    const reqLocation = reqData.location || null; // GeoPoint
+    const userId     = reqData.userId || '';
+    const address    = reqData.address || '';
+
+    try {
+        // ── Step 1: Get actively busy collector IDs from collectorAssign ──
+        const activeAssignSnap = await db.collection('collectorAssign')
+            .where('status', 'in', ['assigned', 'in_progress'])
+            .get();
+        const busyCollectorIds = new Set();
+        activeAssignSnap.forEach(d => busyCollectorIds.add(d.data().collectorId));
+
+        // ── Step 2: Query online, non-busy collectors in same city ──
+        let collectorQuery = db.collection('collectors').where('isOnline', '==', true);
+        if (city) collectorQuery = collectorQuery.where('city', '==', city);
+        const collSnap = await collectorQuery.get();
+
+        const candidates = [];
+        collSnap.forEach(doc => {
+            const c = doc.data();
+            // Skip collectors already set as busy in their own document
+            if (c.isBusy === true) return;
+            // Double-check against active collectorAssign docs
+            if (busyCollectorIds.has(doc.id)) return;
+            candidates.push({ id: doc.id, data: c });
+        });
+
+        // Fallback: if no city-filtered results with isOnline, try status-based query
+        if (candidates.length === 0 && collSnap.empty) {
+            const allSnap = await db.collection('collectors').get();
+            allSnap.forEach(doc => {
+                const c = doc.data();
+                const st = (c.status || c.availability || '').toLowerCase();
+                if (['online', 'active', 'available'].includes(st) &&
+                    !c.isBusy &&
+                    !busyCollectorIds.has(doc.id) &&
+                    (!city || (c.city || c.zone || '').toLowerCase() === city.toLowerCase())) {
+                    candidates.push({ id: doc.id, data: c });
+                }
+            });
+        }
+
+        if (candidates.length === 0) {
+            // No collector available — set status to waiting
+            await db.collection('pickupRequests').doc(requestDocId).update({
+                status: 'waiting',
+                updatedAt: firebase.firestore.FieldValue.serverTimestamp()
+            });
+            console.log('[AutoAssign] No collectors available for', requestDocId, '— status: waiting');
+            showToast('\u26A0\uFE0F No collectors available — request set to waiting');
+            return;
+        }
+
+        // ── Step 3: Sort by distance if GeoPoint available ──
+        if (reqLocation) {
+            candidates.sort((a, b) => {
+                const locA = a.data.location || a.data.currentLocation || null;
+                const locB = b.data.location || b.data.currentLocation || null;
+                return _haversineKm(reqLocation, locA) - _haversineKm(reqLocation, locB);
+            });
+        }
+
+        const chosen = candidates[0];
+        const collectorId = chosen.id;
+        const collectorName = chosen.data.name || collectorId;
+
+        // ── Step 4: Batch write — atomic, prevents partial failure ──
+        const batch = db.batch();
+
+        // Create collectorAssign document
+        const assignRef = db.collection('collectorAssign').doc();
+        const assignId  = assignRef.id;
+        batch.set(assignRef, {
+            requestId:   requestDocId,
+            userId:      userId,
+            collectorId: collectorId,
+            assignedBy:  'system',
+            status:      'assigned',
+            city:        city,
+            address:     address,
+            assignedAt:  firebase.firestore.FieldValue.serverTimestamp()
+        });
+
+        // Update pickupRequests status
+        const reqRef = db.collection('pickupRequests').doc(requestDocId);
+        batch.update(reqRef, {
+            status:        'assigned',
+            collectorId:   collectorId,
+            collectorName: collectorName,
+            assignId:      assignId,
+            assignedAt:    firebase.firestore.FieldValue.serverTimestamp()
+        });
+
+        // Mark collector as busy
+        const collRef = db.collection('collectors').doc(collectorId);
+        batch.update(collRef, {
+            isBusy:         true,
+            currentAssignId: assignId
+        });
+
+        await batch.commit();
+
+        console.log('[AutoAssign] \u2705 Assigned', requestDocId, '\u2192 collector', collectorId, '| assign:', assignId);
+        showToast(`\u2705 Auto-assigned to ${collectorName}`);
+
+    } catch (err) {
+        console.error('[AutoAssign] Error assigning', requestDocId, err);
+        // On failure, reset to pending so it retries when listener fires again
+        try {
+            await db.collection('pickupRequests').doc(requestDocId).update({ status: 'pending' });
+        } catch (_) { /* ignore */ }
+    }
+}
+
+// =============================================================
+// COMPLETION CLEANUP ENGINE
+// Watches collectorAssign where status=="completed" and:
+// archives the doc, deletes the active records, restores collector.
+// =============================================================
+
+// Track processed completions to avoid double-archiving
+const _processingCompletions = new Set();
+
+function initCompletionCleanupEngine() {
+    db.collection('collectorAssign')
+        .where('status', '==', 'completed')
+        .onSnapshot(snapshot => {
+            snapshot.docChanges().forEach(change => {
+                if (change.type !== 'added' && change.type !== 'modified') return;
+                const assignId = change.doc.id;
+                if (_processingCompletions.has(assignId)) return;
+                _processingCompletions.add(assignId);
+
+                const data = change.doc.data();
+                console.log('[Cleanup] Completed assignment:', assignId, data);
+                _cleanupCompletedAssignment(assignId, data)
+                    .finally(() => setTimeout(() => _processingCompletions.delete(assignId), 30000));
+            });
+        }, err => console.error('[Cleanup] Listener error:', err));
+}
+
+async function _cleanupCompletedAssignment(assignId, data) {
+    const { requestId, collectorId } = data;
+    try {
+        const batch = db.batch();
+
+        // 1. Archive to assignmentArchive
+        const archiveRef = db.collection('assignmentArchive').doc(assignId);
+        batch.set(archiveRef, {
+            ...data,
+            archivedAt: firebase.firestore.FieldValue.serverTimestamp()
+        });
+
+        // 2. Delete active collectorAssign doc
+        const assignRef = db.collection('collectorAssign').doc(assignId);
+        batch.delete(assignRef);
+
+        // 3. Delete the original pickupRequest
+        if (requestId) {
+            const reqRef = db.collection('pickupRequests').doc(requestId);
+            batch.delete(reqRef);
+        }
+
+        // 4. Restore collector availability
+        if (collectorId) {
+            const collRef = db.collection('collectors').doc(collectorId);
+            batch.update(collRef, {
+                isBusy:          false,
+                currentAssignId: null
+            });
+        }
+
+        await batch.commit();
+        console.log('[Cleanup] \u2705 Archived & cleaned up assignment:', assignId);
+        showToast('\u2705 Assignment completed & archived');
+    } catch (err) {
+        console.error('[Cleanup] Error cleaning up', assignId, err);
+    }
+}
+
+// =============================================================
+// ACTIVE ASSIGNMENTS PANEL
+// Live real-time table in the Requests page showing all active
+// collectorAssign documents with status and Mark Complete action.
+// =============================================================
+
+function initActiveAssignmentsPanel() {
+    const tbody = document.getElementById('activeAssignmentsTableBody');
+    if (!tbody) return;
+
+    function fmt(ts) {
+        if (!ts) return '-';
+        if (ts.toDate) return ts.toDate().toLocaleString('en-GB');
+        if (ts.seconds) return new Date(ts.seconds * 1000).toLocaleString('en-GB');
+        if (typeof ts === 'string') return ts;
+        return '-';
+    }
+
+    db.collection('collectorAssign').onSnapshot(snapshot => {
+        tbody.innerHTML = '';
+        if (snapshot.empty) {
+            tbody.innerHTML = '<tr class="loading-row"><td colspan="8">No active assignments right now.</td></tr>';
+            return;
+        }
+
+        snapshot.forEach(doc => {
+            const a = doc.data();
+            const sl = (a.status || '').toLowerCase();
+
+            let statusBadge;
+            if (sl === 'assigned') {
+                statusBadge = '<span class="status pending">assigned</span>';
+            } else if (sl === 'in_progress') {
+                statusBadge = '<span class="status online">in progress</span>';
+            } else if (sl === 'waiting') {
+                statusBadge = '<span class="status offline" style="background:#fee2e2;color:#dc2626">waiting</span>';
+            } else {
+                statusBadge = `<span class="status">${a.status || '-'}</span>`;
+            }
+
+            const tr = document.createElement('tr');
+            if (sl === 'waiting') tr.style.background = '#fff5f5';
+
+            const assignIdShort = doc.id.slice(0, 10).toUpperCase();
+            const reqIdShort = (a.requestId || '-').slice(0, 10);
+            const userIdShort = (a.userId || '-').slice(0, 10);
+            const collIdShort = (a.collectorId || '-').slice(0, 10);
+
+            tr.innerHTML = `
+                <td title="${doc.id}">${assignIdShort}&hellip;</td>
+                <td title="${a.requestId || '-'}">${reqIdShort}&hellip;</td>
+                <td title="${a.userId || '-'}">${userIdShort}&hellip;</td>
+                <td title="${a.collectorId || '-'}">${collIdShort}&hellip;</td>
+                <td>${a.assignedBy || 'system'}</td>
+                <td>${statusBadge}</td>
+                <td>${fmt(a.assignedAt)}</td>
+                <td>
+                    <button class="btn btn-success" style="font-size:11px;padding:4px 8px"
+                        onclick="markAssignmentComplete('${doc.id}')">
+                        \u2714 Complete
+                    </button>
+                </td>`;
+
+            tbody.appendChild(tr);
+        });
+    }, err => {
+        console.error('[AssignPanel]', err);
+        if (tbody) tbody.innerHTML = `<tr class="loading-row"><td colspan="8">\u26A0 ${err.message}</td></tr>`;
+    });
+}
+
+/** Admin manually marks an assignment as completed */
+function markAssignmentComplete(assignId) {
+    if (!confirm('Mark this assignment as completed? This will archive it and free the collector.')) return;
+    db.collection('collectorAssign').doc(assignId).update({
+        status: 'completed',
+        completedAt: firebase.firestore.FieldValue.serverTimestamp()
+    }).then(() => {
+        showToast('\uD83D\uDCCB Assignment marked as completed');
+    }).catch(err => {
+        alert('\u26A0 Failed to update: ' + err.message);
+    });
+}
+
+
+// ─── Assign Collector Modal — Full Workflow ───────────────────────────────────
+const ASSIGN_TIMEOUT_MS = 10 * 60 * 1000;   // 10 minutes
+// For quick testing you can lower this, e.g. 30 * 1000 for 30 seconds
+
+let _assignTargetRow       = null;  // <tr> being assigned
+let _assignDocId           = null;  // Firestore pickupRequests doc ID
+let _collectorsCache       = [];    // All online collectors [{id,name,phone,city,rating}]
+let _rejectedCollectors    = [];    // IDs that have already rejected/timed-out
+let _currentCollectorIdx   = -1;    // Index into _collectorsCache of current assignment
+let _countdownInterval     = null;  // setInterval handle for UI countdown
+let _countdownExpiry       = null;  // Date object when timer expires
+let _assignmentListener    = null;  // Firestore onSnapshot unsubscribe fn
+let _timeoutHandle         = null;  // setTimeout handle for 10-min auto-reassign
+
+// ── Open Modal ────────────────────────────────────────────────────────────────
 function openAssignModal(row) {
-    _assignTargetRow = row;
-    _assignDocId = row.dataset.docId || null;
+    _assignTargetRow    = row;
+    _assignDocId        = row.dataset.docId || null;
+    _rejectedCollectors = [];
+    _currentCollectorIdx = -1;
+    _stopCountdown();
+    _stopAssignmentListener();
 
-    // Populate request info label
+    // Populate info label
     const reqId    = row.cells[0] ? row.cells[0].textContent.trim() : '-';
     const location = row.cells[1] ? row.cells[1].textContent.trim() : '-';
     const reqBy    = row.cells[3] ? row.cells[3].textContent.trim() : '-';
     const infoEl   = document.getElementById('assignModalRequestInfo');
-    if (infoEl) infoEl.textContent =
-        `Request: ${reqId}  ·  Location: ${location}  ·  By: ${reqBy}`;
+    if (infoEl) infoEl.textContent = `Request: ${reqId}  ·  Location: ${location}  ·  By: ${reqBy}`;
 
-    // Reset collector info card
-    const infoCard = document.getElementById('selectedCollectorInfo');
-    if (infoCard) { infoCard.innerHTML = ''; infoCard.classList.add('hidden'); }
+    // Reset UI
+    _resetModalUI();
 
-    // Show modal
     document.getElementById('assignModal').classList.remove('hidden');
 
     const select = document.getElementById('collectorSelect');
-    select.innerHTML = '<option value="">— Loading collectors… —</option>';
+    select.innerHTML = '<option value="">— Loading online collectors… —</option>';
     select.onchange = onCollectorSelectChange;
 
-    // Use cached list or fetch from Firestore
-    if (_collectorsCache.length > 0) {
-        populateCollectorDropdown(select);
-    } else {
-        db.collection('collectors').get().then(snapshot => {
+    // Always re-fetch to get fresh online status
+    db.collection('collectors').where('isOnline', '==', true).get()
+        .then(snapshot => {
             _collectorsCache = [];
             snapshot.forEach(doc => {
                 const c = doc.data();
@@ -980,28 +1316,52 @@ function openAssignModal(row) {
                     rating: c.rating !== undefined ? c.rating : '-'
                 });
             });
+
+            // Fallback: if no isOnline field used, try status === 'online'/'active'
+            if (_collectorsCache.length === 0) {
+                return db.collection('collectors').get().then(snap => {
+                    snap.forEach(doc => {
+                        const c = doc.data();
+                        const st = (c.status || c.availability || '').toLowerCase();
+                        if (st === 'online' || st === 'active' || st === 'available') {
+                            _collectorsCache.push({
+                                id:     doc.id,
+                                name:   c.name  || '-',
+                                phone:  c.phone || c.phone_number || '-',
+                                city:   c.city  || c.zone || c.location || '-',
+                                rating: c.rating !== undefined ? c.rating : '-'
+                            });
+                        }
+                    });
+                    populateCollectorDropdown(select);
+                });
+            }
             populateCollectorDropdown(select);
-        }).catch(err => {
+        })
+        .catch(err => {
             select.innerHTML = '<option value="">⚠ Failed to load collectors</option>';
             console.error('[assignModal collectors]', err);
         });
-    }
 }
 
+// ── Populate dropdown ─────────────────────────────────────────────────────────
 function populateCollectorDropdown(select) {
-    if (_collectorsCache.length === 0) {
-        select.innerHTML = '<option value="">No collectors found</option>';
+    // Filter out already-rejected collectors
+    const available = _collectorsCache.filter(c => !_rejectedCollectors.includes(c.id));
+    if (available.length === 0) {
+        select.innerHTML = '<option value="">— No online collectors available —</option>';
         return;
     }
-    select.innerHTML = '<option value="">— Select a collector —</option>';
-    _collectorsCache.forEach(c => {
+    select.innerHTML = '<option value="">— Select an online collector —</option>';
+    available.forEach(c => {
         const opt = document.createElement('option');
         opt.value = c.id;
-        opt.textContent = `${c.name}  (${c.city})`;
+        opt.textContent = `🟢 ${c.name}  (${c.city})`;
         select.appendChild(opt);
     });
 }
 
+// ── Collector info preview ────────────────────────────────────────────────────
 function onCollectorSelectChange() {
     const select   = document.getElementById('collectorSelect');
     const infoCard = document.getElementById('selectedCollectorInfo');
@@ -1010,62 +1370,324 @@ function onCollectorSelectChange() {
     if (!select.value || !chosen) { infoCard.classList.add('hidden'); return; }
     infoCard.innerHTML =
         `<strong>👷 ${chosen.name}</strong>
-         📞 ${chosen.phone} &nbsp;|&nbsp; 📍 ${chosen.city} &nbsp;|&nbsp; ⭐ ${chosen.rating}`;
+         📞 ${chosen.phone} &nbsp;|&nbsp; 📍 ${chosen.city} &nbsp;|&nbsp; ⭐ ${chosen.rating}
+         <br><span style="font-size:11px;color:#15803d;font-weight:600">🟢 Currently Online</span>`;
     infoCard.classList.remove('hidden');
 }
 
+// ── Close Modal ───────────────────────────────────────────────────────────────
 function closeAssignModal() {
+    _stopCountdown();
+    _stopAssignmentListener();
     document.getElementById('assignModal').classList.add('hidden');
-    _assignTargetRow = null;
-    _assignDocId     = null;
+    _assignTargetRow     = null;
+    _assignDocId         = null;
+    _rejectedCollectors  = [];
+    _currentCollectorIdx = -1;
 }
 
-/**
- * Saves the collector assignment to Firestore and updates the table row.
- */
+// ── Confirm Assignment (first or manual retry) ────────────────────────────────
 function confirmAssignCollector() {
     const select = document.getElementById('collectorSelect');
     const chosen = _collectorsCache.find(c => c.id === select.value);
-    if (!chosen) {
-        alert('⚠ Please select a collector first.');
+    if (!chosen) { alert('⚠ Please select a collector first.'); return; }
+
+    _currentCollectorIdx = _collectorsCache.indexOf(chosen);
+    _sendAssignment(chosen);
+}
+
+// ── Try Next Collector (manual button) ───────────────────────────────────────
+function tryNextCollector() {
+    _stopCountdown();
+    _stopAssignmentListener();
+
+    const available = _collectorsCache.filter(c => !_rejectedCollectors.includes(c.id));
+    if (available.length === 0) {
+        _setStatusBadge('timed-out', '❌ No More Online Collectors Available');
+        document.getElementById('tryNextCollectorBtn').classList.add('hidden');
+        showToast('⚠ No more online collectors are available right now.');
         return;
     }
 
+    // Fill dropdown with remaining collectors and let admin pick
+    const select = document.getElementById('collectorSelect');
+    populateCollectorDropdown(select);
+    select.value = '';
+    document.getElementById('selectedCollectorInfo').classList.add('hidden');
+    document.getElementById('assignStatusPanel').classList.add('hidden');
+    document.getElementById('confirmAssignBtn').classList.remove('hidden');
+    document.getElementById('tryNextCollectorBtn').classList.add('hidden');
+}
+
+// ── Core: write Firestore docs + start timer ──────────────────────────────────
+function _sendAssignment(collector) {
     const btn = document.getElementById('confirmAssignBtn');
-    btn.disabled = true;
+    btn.disabled  = true;
     btn.textContent = 'Saving…';
 
-    const update = {
-        collectorId:   chosen.id,
-        collectorName: chosen.name,
-        status:        'assigned',
-        assignedAt:    new Date().toISOString()
-    };
+    const now       = new Date();
+    const expiresAt = new Date(now.getTime() + ASSIGN_TIMEOUT_MS);
+    const rowData   = _assignTargetRow;
 
-    // Save to Firestore if we have a doc ID
-    const savePromise = _assignDocId
-        ? db.collection('pickupRequests').doc(_assignDocId).update(update)
+    const reqId    = rowData && rowData.cells[0] ? rowData.cells[0].textContent.trim() : '-';
+    const location = rowData && rowData.cells[1] ? rowData.cells[1].textContent.trim() : '-';
+    const wasteType= rowData && rowData.cells[2] ? rowData.cells[2].textContent.trim() : '-';
+    const userName  = rowData && rowData.cells[3] ? rowData.cells[3].textContent.trim() : '-';
+
+    // 1. Update pickupRequests
+    const requestUpdate = _assignDocId
+        ? db.collection('pickupRequests').doc(_assignDocId).update({
+            collectorId:   collector.id,
+            collectorName: collector.name,
+            status:        'awaiting_collector',
+            assignedAt:    now.toISOString()
+          })
         : Promise.resolve();
 
-    savePromise.then(() => {
-        // Update the row in the table without re-fetch
-        if (_assignTargetRow) {
-            const row = _assignTargetRow;
-            // col 4 = Assigned Collector, col 5 = Status
-            if (row.cells[4]) row.cells[4].textContent = chosen.name;
-            if (row.cells[5]) row.cells[5].innerHTML =
-                '<span class="status pending">assigned</span>';
+    // 2. Write collectorAssignments record
+    const assignmentDoc = _assignDocId
+        ? db.collection('collectorAssignments').doc(_assignDocId).set({
+            requestId:          reqId,
+            requestDocId:       _assignDocId,
+            collectorId:        collector.id,
+            collectorName:      collector.name,
+            status:             'awaiting_response',
+            assignedAt:         now.toISOString(),
+            expiresAt:          expiresAt.toISOString(),
+            rejectedCollectors: _rejectedCollectors
+          })
+        : Promise.resolve();
+
+    // 3. Write collector notification (mobile app reads this)
+    const notifDoc = db.collection('collector_notifications')
+        .doc(collector.id)
+        .collection('notifications')
+        .doc(_assignDocId || ('notif_' + Date.now()))
+        .set({
+            type:       'pickup_assignment',
+            requestId:  reqId,
+            requestDocId: _assignDocId || null,
+            location:   location,
+            wasteType:  wasteType,
+            userName:   userName,
+            message:    `You have been assigned pickup request ${reqId}. Please accept or reject within 10 minutes.`,
+            status:     'unread',
+            assignedAt: now.toISOString(),
+            expiresAt:  expiresAt.toISOString(),
+            createdAt:  now.toISOString()
+        });
+
+    Promise.all([requestUpdate, assignmentDoc, notifDoc])
+        .then(() => {
+            btn.disabled    = false;
+            btn.textContent = '✅ Confirm Assignment';
+            btn.classList.add('hidden');           // hide confirm btn while waiting
+            document.getElementById('tryNextCollectorBtn').classList.add('hidden');
+
+            // Show status panel
+            document.getElementById('assignStatusPanel').classList.remove('hidden');
+            document.getElementById('assignCollectorNameLabel').textContent =
+                `Assigned to: ${collector.name} (${collector.city})`;
+            _setStatusBadge('awaiting', '⏳ Awaiting Response');
+
+            // Start countdown + Firestore listener
+            _startCountdown(expiresAt);
+            _watchAssignmentResponse(_assignDocId, collector);
+
+            // Update table row immediately
+            if (_assignTargetRow) {
+                if (_assignTargetRow.cells[4]) _assignTargetRow.cells[4].textContent = collector.name;
+                if (_assignTargetRow.cells[5]) _assignTargetRow.cells[5].innerHTML =
+                    '<span class="status pending">awaiting collector</span>';
+            }
+            showToast(`📨 ${collector.name} notified — waiting for response…`);
+        })
+        .catch(err => {
+            btn.disabled    = false;
+            btn.textContent = '✅ Confirm Assignment';
+            console.error('[_sendAssignment]', err);
+            alert('⚠ Failed to save assignment: ' + err.message);
+        });
+}
+
+// ── Countdown timer ───────────────────────────────────────────────────────────
+function _startCountdown(expiresAt) {
+    _countdownExpiry = expiresAt;
+    const totalMs    = ASSIGN_TIMEOUT_MS;
+
+    function tick() {
+        const remaining = _countdownExpiry - Date.now();
+        const timerEl   = document.getElementById('assignCountdown');
+        const barEl     = document.getElementById('assignCountdownBar');
+        if (!timerEl) return;
+
+        if (remaining <= 0) {
+            timerEl.textContent = '00:00';
+            if (barEl) { barEl.style.width = '0%'; barEl.className = 'countdown-bar-fill critical'; }
+            timerEl.className = 'countdown-timer critical';
+            clearInterval(_countdownInterval);
+            _countdownInterval = null;
+            _handleAssignmentTimeout();
+            return;
         }
-        closeAssignModal();
-        btn.disabled = false;
-        btn.textContent = '✅ Confirm Assignment';
-        showToast(`✅ ${chosen.name} assigned successfully!`);
-    }).catch(err => {
-        console.error('[confirmAssign]', err);
-        btn.disabled = false;
-        btn.textContent = '✅ Confirm Assignment';
-        alert('⚠ Failed to save assignment: ' + err.message);
-    });
+
+        const mins = Math.floor(remaining / 60000);
+        const secs = Math.floor((remaining % 60000) / 1000);
+        timerEl.textContent = `${String(mins).padStart(2,'0')}:${String(secs).padStart(2,'0')}`;
+
+        const pct = (remaining / totalMs) * 100;
+        if (barEl) barEl.style.width = pct + '%';
+
+        if (remaining < 2 * 60 * 1000) {          // < 2 min
+            timerEl.className = 'countdown-timer critical';
+            if (barEl) barEl.className = 'countdown-bar-fill critical';
+        } else if (remaining < 5 * 60 * 1000) {   // < 5 min
+            timerEl.className = 'countdown-timer warning';
+            if (barEl) barEl.className = 'countdown-bar-fill warning';
+        }
+    }
+
+    tick();
+    _countdownInterval = setInterval(tick, 1000);
+}
+
+function _stopCountdown() {
+    if (_countdownInterval) { clearInterval(_countdownInterval); _countdownInterval = null; }
+    if (_timeoutHandle)     { clearTimeout(_timeoutHandle);      _timeoutHandle     = null; }
+}
+
+// ── Watch Firestore for collector response ────────────────────────────────────
+function _watchAssignmentResponse(docId, collector) {
+    if (!docId) return;
+    _stopAssignmentListener();
+
+    _assignmentListener = db.collection('collectorAssignments').doc(docId)
+        .onSnapshot(snap => {
+            if (!snap.exists) return;
+            const data   = snap.data();
+            const status = (data.status || '').toLowerCase();
+
+            if (status === 'accepted') {
+                _stopCountdown();
+                _stopAssignmentListener();
+                _setStatusBadge('accepted', '✅ Accepted');
+                document.getElementById('tryNextCollectorBtn').classList.add('hidden');
+
+                // Update pickupRequests to 'assigned'
+                if (docId) {
+                    db.collection('pickupRequests').doc(docId).update({
+                        status: 'assigned',
+                        collectorId:   collector.id,
+                        collectorName: collector.name
+                    }).catch(e => console.warn('[accept update]', e));
+                }
+
+                // Update table row
+                if (_assignTargetRow) {
+                    if (_assignTargetRow.cells[4]) _assignTargetRow.cells[4].textContent = collector.name;
+                    if (_assignTargetRow.cells[5]) _assignTargetRow.cells[5].innerHTML =
+                        '<span class="status online">assigned</span>';
+                }
+
+                showToast(`✅ ${collector.name} accepted the request!`);
+
+                // Auto-close modal after 2 seconds
+                setTimeout(() => closeAssignModal(), 2500);
+
+            } else if (status === 'rejected') {
+                _stopCountdown();
+                _stopAssignmentListener();
+                _setStatusBadge('rejected', '❌ Rejected');
+                _rejectedCollectors.push(collector.id);
+
+                showToast(`❌ ${collector.name} rejected — trying next collector…`);
+                setTimeout(() => _autoReassign(), 1800);
+            }
+        }, err => console.error('[watchAssignmentResponse]', err));
+}
+
+function _stopAssignmentListener() {
+    if (_assignmentListener) { _assignmentListener(); _assignmentListener = null; }
+}
+
+// ── Auto-reassign on timeout ──────────────────────────────────────────────────
+function _handleAssignmentTimeout() {
+    // Mark assignment as expired in Firestore
+    if (_assignDocId) {
+        db.collection('collectorAssignments').doc(_assignDocId).update({
+            status: 'timed_out'
+        }).catch(e => console.warn('[timeout update]', e));
+    }
+
+    const currentCollector = _currentCollectorIdx >= 0 ? _collectorsCache[_currentCollectorIdx] : null;
+    if (currentCollector) _rejectedCollectors.push(currentCollector.id);
+
+    _setStatusBadge('timed-out', '⏰ Timed Out — No Response');
+    showToast(`⏰ No response — reassigning automatically…`);
+    setTimeout(() => _autoReassign(), 1800);
+}
+
+// ── Auto-reassign to next available online collector ──────────────────────────
+function _autoReassign() {
+    const available = _collectorsCache.filter(c => !_rejectedCollectors.includes(c.id));
+
+    if (available.length === 0) {
+        _setStatusBadge('timed-out', '❌ No More Online Collectors');
+        showToast('⚠ All online collectors unavailable. Please try manually later.');
+        document.getElementById('tryNextCollectorBtn').classList.add('hidden');
+        // Reset request status back to pending
+        if (_assignDocId) {
+            db.collection('pickupRequests').doc(_assignDocId).update({
+                status: 'pending',
+                collectorId:   null,
+                collectorName: null
+            }).catch(e => console.warn('[reset pending]', e));
+        }
+        if (_assignTargetRow && _assignTargetRow.cells[5]) {
+            _assignTargetRow.cells[5].innerHTML = '<span class="status pending">pending</span>';
+        }
+        return;
+    }
+
+    const next = available[0];
+    _currentCollectorIdx = _collectorsCache.indexOf(next);
+
+    // Update status panel for new collector
+    document.getElementById('assignCollectorNameLabel').textContent =
+        `Now trying: ${next.name} (${next.city})`;
+    _setStatusBadge('awaiting', '⏳ Awaiting Response');
+    document.getElementById('assignCountdown').className = 'countdown-timer';
+    const barEl = document.getElementById('assignCountdownBar');
+    if (barEl) { barEl.style.width = '100%'; barEl.className = 'countdown-bar-fill'; }
+
+    showToast(`📨 Trying ${next.name}…`);
+    _sendAssignment(next);
+}
+
+// ── Helper: update status badge ───────────────────────────────────────────────
+function _setStatusBadge(state, text) {
+    const el = document.getElementById('assignStatusLabel');
+    if (!el) return;
+    el.className = `assign-status-badge ${state}`;
+    el.textContent = text;
+}
+
+// ── Helper: reset modal to initial state ──────────────────────────────────────
+function _resetModalUI() {
+    const infoCard    = document.getElementById('selectedCollectorInfo');
+    const statusPanel = document.getElementById('assignStatusPanel');
+    const confirmBtn  = document.getElementById('confirmAssignBtn');
+    const nextBtn     = document.getElementById('tryNextCollectorBtn');
+
+    if (infoCard)    { infoCard.innerHTML = ''; infoCard.classList.add('hidden'); }
+    if (statusPanel) statusPanel.classList.add('hidden');
+    if (confirmBtn)  { confirmBtn.classList.remove('hidden'); confirmBtn.disabled = false; confirmBtn.textContent = '✅ Confirm Assignment'; }
+    if (nextBtn)     nextBtn.classList.add('hidden');
+
+    const timerEl = document.getElementById('assignCountdown');
+    const barEl   = document.getElementById('assignCountdownBar');
+    if (timerEl) { timerEl.textContent = '10:00'; timerEl.className = 'countdown-timer'; }
+    if (barEl)   { barEl.style.width = '100%'; barEl.className = 'countdown-bar-fill'; }
 }
 
 /** Lightweight toast notification */
@@ -1086,5 +1708,5 @@ function showToast(msg) {
     toast.textContent = msg;
     toast.style.opacity = '1';
     clearTimeout(toast._timer);
-    toast._timer = setTimeout(() => { toast.style.opacity = '0'; }, 3000);
+    toast._timer = setTimeout(() => { toast.style.opacity = '0'; }, 4000);
 }

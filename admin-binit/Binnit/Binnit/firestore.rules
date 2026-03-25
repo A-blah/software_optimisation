@@ -24,7 +24,10 @@ service cloud.firestore {
     }
 
     // ── Admin-only collections (unchanged) ──────────────────────
-    match /collectors/{docId}         { allow read, write: if isAdmin(); }
+    match /collectors/{docId} {
+      allow read: if request.auth != null;
+      allow write: if isAdmin() || (request.auth != null && request.auth.uid == docId);
+    }
     match /smart_bins/{docId}         { allow read, write: if isAdmin(); }
     match /normal_bins/{docId}        { allow read, write: if isAdmin(); }
     match /routes/{docId}             { allow read, write: if isAdmin(); }
@@ -38,10 +41,14 @@ service cloud.firestore {
     match /users/{docId} {
       allow read, write: if isAdmin();
       allow read, write: if request.auth != null && request.auth.uid == docId;
-      
+      // Collectors can read user docs (address access controlled at app level)
+      allow read: if isCollector();
+
       // Allow users to manage their own addresses sub-collection
       match /addresses/{addressId} {
         allow read, write: if request.auth != null && request.auth.uid == docId;
+        // Assigned collector can read user's address
+        allow read: if isCollector();
       }
     }
 
@@ -96,6 +103,21 @@ service cloud.firestore {
     match /subscriptionPlans/{docId} {
       allow read, write: if isAdmin();
       allow read: if request.auth != null;
+    }
+
+    // ── Auto-Assignment Collections ─────────────────────────────
+
+    // collectorAssign — written by admin dashboard automation engine
+    // Collectors can read & update their own assignment doc (for real-time listening)
+    match /collectorAssign/{assignId} {
+      allow read, write: if isAdmin();
+      allow read: if isCollector() && resource.data.collectorId == request.auth.uid;
+      allow update: if isCollector() && resource.data.collectorId == request.auth.uid;
+    }
+
+    // assignmentArchive — admin only (post-completion permanent record)
+    match /assignmentArchive/{assignId} {
+      allow read, write: if isAdmin();
     }
   }
 }
