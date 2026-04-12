@@ -1734,3 +1734,28 @@ tbody tr:hover {
 .countdown-bar-fill.critical {
     background: linear-gradient(90deg, #ef4444, #f87171);
 }
+
+/* ======================
+   ADMIN ASSIGN NOTIFICATION
+   ====================== */
+.admin-assign-notification {
+    border-radius: 12px;
+    padding: 16px 18px;
+    margin-top: 14px;
+    animation: slideDown 0.4s ease;
+}
+
+.admin-assign-notification.hidden {
+    display: none;
+}
+
+@keyframes slideDown {
+    from {
+        opacity: 0;
+        transform: translateY(-12px);
+    }
+    to {
+        opacity: 1;
+        transform: translateY(0);
+    }
+}

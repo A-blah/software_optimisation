@@ -1439,19 +1439,22 @@ function _sendAssignment(collector) {
         ? db.collection('pickupRequests').doc(_assignDocId).update({
             collectorId:   collector.id,
             collectorName: collector.name,
-            status:        'awaiting_collector',
+            status:        'ASSIGNED',
             assignedAt:    now.toISOString()
           })
         : Promise.resolve();
 
-    // 2. Write collectorAssignments record
+    // 2. Write collectorAssign record (same collection the collector app listens to)
     const assignmentDoc = _assignDocId
-        ? db.collection('collectorAssignments').doc(_assignDocId).set({
+        ? db.collection('collectorAssign').doc(_assignDocId).set({
             requestId:          reqId,
             requestDocId:       _assignDocId,
             collectorId:        collector.id,
             collectorName:      collector.name,
             status:             'awaiting_response',
+            assignedBy:         'admin',
+            city:               _assignTargetRow && _assignTargetRow.cells[1] ? _assignTargetRow.cells[1].textContent.trim() : '',
+            address:            location,
             assignedAt:         now.toISOString(),
             expiresAt:          expiresAt.toISOString(),
             rejectedCollectors: _rejectedCollectors
@@ -1498,7 +1501,7 @@ function _sendAssignment(collector) {
             if (_assignTargetRow) {
                 if (_assignTargetRow.cells[4]) _assignTargetRow.cells[4].textContent = collector.name;
                 if (_assignTargetRow.cells[5]) _assignTargetRow.cells[5].innerHTML =
-                    '<span class="status pending">awaiting collector</span>';
+                    '<span class="status pending">assigned</span>';
             }
             showToast(`📨 ${collector.name} notified — waiting for response…`);
         })
@@ -1561,7 +1564,7 @@ function _watchAssignmentResponse(docId, collector) {
     if (!docId) return;
     _stopAssignmentListener();
 
-    _assignmentListener = db.collection('collectorAssignments').doc(docId)
+    _assignmentListener = db.collection('collectorAssign').doc(docId)
         .onSnapshot(snap => {
             if (!snap.exists) return;
             const data   = snap.data();
@@ -1589,10 +1592,14 @@ function _watchAssignmentResponse(docId, collector) {
                         '<span class="status online">assigned</span>';
                 }
 
+                // ── Notify Admin: Collector Accepted ──
+                _showAdminNotification('accepted',
+                    `✅ ${collector.name} has accepted the assignment!`,
+                    `Collector <strong>${collector.name}</strong> (${collector.city}) has accepted the pickup request. The assignment is now confirmed.`);
                 showToast(`✅ ${collector.name} accepted the request!`);
 
-                // Auto-close modal after 2 seconds
-                setTimeout(() => closeAssignModal(), 2500);
+                // Auto-close modal after 4 seconds (enough time to read notification)
+                setTimeout(() => closeAssignModal(), 4000);
 
             } else if (status === 'rejected') {
                 _stopCountdown();
@@ -1600,8 +1607,40 @@ function _watchAssignmentResponse(docId, collector) {
                 _setStatusBadge('rejected', '❌ Rejected');
                 _rejectedCollectors.push(collector.id);
 
-                showToast(`❌ ${collector.name} rejected — trying next collector…`);
-                setTimeout(() => _autoReassign(), 1800);
+                // ── Notify Admin: Collector Rejected ──
+                const remaining = _collectorsCache.filter(c => !_rejectedCollectors.includes(c.id));
+                const remainingMsg = remaining.length > 0
+                    ? `There are <strong>${remaining.length}</strong> other collector(s) available. Use the <em>"🔄 Try Next Collector"</em> button to assign the next one.`
+                    : `<strong>No other collectors</strong> are currently available. The request will be set back to pending.`;
+
+                _showAdminNotification('rejected',
+                    `❌ ${collector.name} has rejected the assignment`,
+                    `Collector <strong>${collector.name}</strong> has rejected this pickup request. ` +
+                    `They have been removed from the available list for this request.<br><br>${remainingMsg}`);
+                showToast(`❌ ${collector.name} rejected the assignment`);
+
+                // Update dropdown to exclude the rejected collector
+                const select = document.getElementById('collectorSelect');
+                populateCollectorDropdown(select);
+
+                // Show "Try Next Collector" button if there are remaining collectors
+                if (remaining.length > 0) {
+                    document.getElementById('tryNextCollectorBtn').classList.remove('hidden');
+                    document.getElementById('confirmAssignBtn').classList.remove('hidden');
+                } else {
+                    // No collectors left — reset request to pending
+                    document.getElementById('tryNextCollectorBtn').classList.add('hidden');
+                    if (_assignDocId) {
+                        db.collection('pickupRequests').doc(_assignDocId).update({
+                            status: 'pending',
+                            collectorId:   null,
+                            collectorName: null
+                        }).catch(e => console.warn('[reset pending]', e));
+                    }
+                    if (_assignTargetRow && _assignTargetRow.cells[5]) {
+                        _assignTargetRow.cells[5].innerHTML = '<span class="status pending">pending</span>';
+                    }
+                }
             }
         }, err => console.error('[watchAssignmentResponse]', err));
 }
@@ -1610,11 +1649,13 @@ function _stopAssignmentListener() {
     if (_assignmentListener) { _assignmentListener(); _assignmentListener = null; }
 }
 
-// ── Auto-reassign on timeout ──────────────────────────────────────────────────
+// ── Handle timeout — notify admin and give manual control ─────────────────────
 function _handleAssignmentTimeout() {
+    _stopAssignmentListener();
+
     // Mark assignment as expired in Firestore
     if (_assignDocId) {
-        db.collection('collectorAssignments').doc(_assignDocId).update({
+        db.collection('collectorAssign').doc(_assignDocId).update({
             status: 'timed_out'
         }).catch(e => console.warn('[timeout update]', e));
     }
@@ -1623,8 +1664,39 @@ function _handleAssignmentTimeout() {
     if (currentCollector) _rejectedCollectors.push(currentCollector.id);
 
     _setStatusBadge('timed-out', '⏰ Timed Out — No Response');
-    showToast(`⏰ No response — reassigning automatically…`);
-    setTimeout(() => _autoReassign(), 1800);
+
+    const collectorName = currentCollector ? currentCollector.name : 'The assigned collector';
+    const remaining = _collectorsCache.filter(c => !_rejectedCollectors.includes(c.id));
+    const remainingMsg = remaining.length > 0
+        ? `There are <strong>${remaining.length}</strong> other collector(s) available. Use the <em>"🔄 Try Next Collector"</em> button to assign the next one.`
+        : `<strong>No other collectors</strong> are currently available. The request will be set back to pending.`;
+
+    _showAdminNotification('rejected',
+        `⏰ ${collectorName} did not respond within 10 minutes`,
+        `${collectorName} failed to respond to the assignment in time. ` +
+        `They have been removed from the available list for this request.<br><br>${remainingMsg}`);
+    showToast(`⏰ ${collectorName} did not respond`);
+
+    // Update dropdown and show Try Next button
+    const select = document.getElementById('collectorSelect');
+    populateCollectorDropdown(select);
+
+    if (remaining.length > 0) {
+        document.getElementById('tryNextCollectorBtn').classList.remove('hidden');
+        document.getElementById('confirmAssignBtn').classList.remove('hidden');
+    } else {
+        document.getElementById('tryNextCollectorBtn').classList.add('hidden');
+        if (_assignDocId) {
+            db.collection('pickupRequests').doc(_assignDocId).update({
+                status: 'pending',
+                collectorId:   null,
+                collectorName: null
+            }).catch(e => console.warn('[reset pending]', e));
+        }
+        if (_assignTargetRow && _assignTargetRow.cells[5]) {
+            _assignTargetRow.cells[5].innerHTML = '<span class="status pending">pending</span>';
+        }
+    }
 }
 
 // ── Auto-reassign to next available online collector ──────────────────────────
@@ -1688,6 +1760,53 @@ function _resetModalUI() {
     const barEl   = document.getElementById('assignCountdownBar');
     if (timerEl) { timerEl.textContent = '10:00'; timerEl.className = 'countdown-timer'; }
     if (barEl)   { barEl.style.width = '100%'; barEl.className = 'countdown-bar-fill'; }
+
+    // Clear any admin notification
+    const notifEl = document.getElementById('adminAssignNotification');
+    if (notifEl) { notifEl.innerHTML = ''; notifEl.classList.add('hidden'); }
+}
+
+// ── Admin Notification inside the Assign Modal ───────────────────────────────
+function _showAdminNotification(type, title, message) {
+    let notifEl = document.getElementById('adminAssignNotification');
+    if (!notifEl) {
+        // Create the notification element if it doesn't exist
+        notifEl = document.createElement('div');
+        notifEl.id = 'adminAssignNotification';
+        const statusPanel = document.getElementById('assignStatusPanel');
+        if (statusPanel) statusPanel.parentNode.insertBefore(notifEl, statusPanel.nextSibling);
+    }
+
+    const isAccepted = type === 'accepted';
+    const bgColor    = isAccepted ? '#f0fdf4' : '#fef2f2';
+    const borderColor = isAccepted ? '#10b981' : '#ef4444';
+    const iconColor  = isAccepted ? '#059669' : '#dc2626';
+    const icon       = isAccepted ? '🎉' : '⚠️';
+
+    notifEl.className = 'admin-assign-notification';
+    notifEl.style.cssText = [
+        `background:${bgColor}`,
+        `border:2px solid ${borderColor}`,
+        'border-radius:12px',
+        'padding:16px 18px',
+        'margin-top:14px',
+        'animation:slideDown 0.4s ease'
+    ].join(';');
+
+    notifEl.innerHTML = `
+        <div style="display:flex;align-items:flex-start;gap:10px">
+            <span style="font-size:24px">${icon}</span>
+            <div>
+                <div style="font-weight:700;font-size:15px;color:${iconColor};margin-bottom:4px">
+                    ${title}
+                </div>
+                <div style="font-size:13px;color:#374151;line-height:1.5">
+                    ${message}
+                </div>
+            </div>
+        </div>`;
+
+    notifEl.classList.remove('hidden');
 }
 
 /** Lightweight toast notification */
